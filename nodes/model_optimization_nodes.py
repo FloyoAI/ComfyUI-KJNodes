@@ -13,6 +13,7 @@ from comfy.cli_args import args
 from comfy.ldm.modules.attention import wrap_attn, optimized_attention, attention_pytorch
 import comfy.utils
 import comfy.sd
+import comfy.ops
 
 try:
     from comfy_api.latest import io
@@ -101,7 +102,7 @@ class PathchSageAttentionKJ():
     def INPUT_TYPES(s):
         return {"required": {
             "model": ("MODEL",),
-            "sage_attention": (sageattn_modes, {"default": False, "tooltip": "Global patch comfy attention to use sageattn, once patched to revert back to normal you would need to run this node again with disabled option."}),
+            "sage_attention": (sageattn_modes, {"default": False, "tooltip": "Patch the attention of the model passing through this node to use sageattn. To revert, run this node again with the disabled option. Requires the sageattention library to be installed."}),
         },
         "optional": {
             "allow_compile": ("BOOLEAN", {"default": False, "tooltip": "Allow the use of torch.compile for the sage attention function, requires latest sageattn 2.2.0 or higher."})
@@ -126,6 +127,101 @@ class PathchSageAttentionKJ():
 
         # attention override
         model_clone.model_options["transformer_options"]["optimized_attention_override"] = attention_override_sage
+
+        return model_clone,
+
+
+def get_flash_func(allow_compile=False, cast_dtype=torch.float16):
+    # Prefer FA2 (broad arch support, plain tensor return); fall back to FA3
+    # (flash_attn_interface), which has no dropout arg and returns (out, lse).
+    is_fa3 = False
+    try:
+        from flash_attn import flash_attn_func
+    except ImportError:
+        try:
+            from flash_attn_interface import flash_attn_func
+            is_fa3 = True
+        except ImportError:
+            raise ImportError(
+                "Flash attention not found. Install either FA2 ('flash_attn') or "
+                "FA3 ('flash_attn_interface', pip package 'flash-attn-3')."
+            )
+    logging.info(f"Using flash attention {'3' if is_fa3 else '2'}: cast_dtype={cast_dtype}")
+
+    # q, k, v in NHD layout (b, seq, heads, dim_head)
+    def flash_func(q, k, v):
+        if is_fa3:
+            out = flash_attn_func(q, k, v, causal=False)
+        else:
+            out = flash_attn_func(q, k, v, dropout_p=0.0, causal=False)
+        # FA3 returns (out, softmax_lse); FA2 returns the tensor directly
+        return out[0] if isinstance(out, tuple) else out
+
+    if not allow_compile:
+        flash_func = torch.compiler.disable()(flash_func)
+
+    if torch.cuda.is_available():
+        probe = torch.zeros(1, 8, 2, 64, dtype=cast_dtype, device="cuda")
+        flash_func(probe, probe, probe)
+
+    @wrap_attn
+    def attention_flash(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
+        if mask is not None:
+            raise RuntimeError("Flash attention does not support attention masks")
+        in_dtype = v.dtype
+        # flash_attn only supports fp16/bf16
+        if q.dtype == torch.float32 or k.dtype == torch.float32 or v.dtype == torch.float32:
+            q, k, v = q.to(cast_dtype), k.to(cast_dtype), v.to(cast_dtype)
+        # flash_attn wants NHD layout (b, seq, heads, dim_head)
+        if skip_reshape:
+            # input is HND (b, heads, seq, dim_head)
+            b, _, _, dim_head = q.shape
+            q, k, v = map(lambda t: t.transpose(1, 2), (q, k, v))
+        else:
+            b, _, dim_head = q.shape
+            dim_head //= heads
+            q, k, v = map(lambda t: t.view(b, -1, heads, dim_head), (q, k, v))
+        out = flash_func(q, k, v).to(in_dtype)
+        if skip_output_reshape:
+            out = out.transpose(1, 2)  # NHD -> HND
+        else:
+            out = out.reshape(b, -1, heads * dim_head)
+        return out
+    return attention_flash
+
+
+class PatchFlashAttentionKJ():
+    @classmethod
+    def INPUT_TYPES(s):
+        return {"required": {
+            "model": ("MODEL",),
+        },
+        "optional": {
+            "allow_compile": ("BOOLEAN", {"default": False, "tooltip": "Allow torch.compile to trace into the flash attention function. If disabled (default), the function is wrapped with torch.compiler.disable() for compatibility, matching the sage attention node."}),
+        }}
+
+    RETURN_TYPES = ("MODEL", )
+    FUNCTION = "patch"
+    DESCRIPTION = "Experimental node for patching attention to use flash attention, without the silent SDPA fallback the ComfyUI default does. Patches the attention of the model passing through this node; to disable, bypass or disconnect this node. Requires the flash_attn library to be installed."
+    EXPERIMENTAL = True
+    CATEGORY = "KJNodes/experimental"
+
+    def patch(self, model, allow_compile=False):
+        # match the model's compute dtype for the fp32 downcast, fall back to fp16
+        inference_dtype = model.model.get_dtype_inference() if hasattr(model.model, "get_dtype_inference") else torch.float16
+        cast_dtype = inference_dtype if inference_dtype in (torch.float16, torch.bfloat16) else torch.float16
+
+        new_attention = get_flash_func(
+            allow_compile=allow_compile,
+            cast_dtype=cast_dtype,
+        )
+
+        model_clone = model.clone()
+        def attention_override_flash(func, *args, **kwargs):
+            return new_attention.__wrapped__(*args, **kwargs)
+
+        # attention override
+        model_clone.model_options["transformer_options"]["optimized_attention_override"] = attention_override_flash
 
         return model_clone,
 
@@ -477,6 +573,75 @@ class TorchCompileModelWanVideoV2:
         return (m, )
 
 
+_aimdo_patched = False
+
+def patch_aimdo_for_compile():
+    # reduce recompiles with dynamic VRAM
+    global _aimdo_patched
+    if _aimdo_patched:
+        return
+    _aimdo_patched = True
+    names = ("cast_bias_weight", "uncast_bias_weight", "cast_modules_with_vbar", "resolve_cast_module_with_vbar")
+    for name in names:
+        fn = getattr(comfy.ops, name, None)
+        if fn is not None:
+            setattr(comfy.ops, name, torch._dynamo.disable(fn))
+    try:
+        import comfy_aimdo.torch as _at
+        _at.get_tensor_from_raw_ptr = torch._dynamo.disable(_at.get_tensor_from_raw_ptr)
+    except Exception:
+        pass
+    logging.info("KJNodes dynamic-compile: comfy.ops weight cast marked as eager graph break (recompile fix active).")
+
+
+def skip_torch_compile_dict(guard_entries):
+    # don't recompile when transformer_options change
+    return [("transformer_options" not in entry.name) for entry in guard_entries]
+
+
+def build_compile_kwargs(backend, mode, fullgraph, dynamic, use_guard_filter=True):
+    # torch.compile forbids passing mode and options together; an explicit mode wins,
+    # otherwise attach the guard filter via options on the default mode.
+    kw = {"backend": backend, "fullgraph": fullgraph, "dynamic": dynamic}
+    if mode and mode != "default":
+        kw["mode"] = mode
+    elif use_guard_filter:
+        kw["options"] = {"guard_filter_fn": skip_torch_compile_dict}
+    return kw
+
+import weakref as _kj_weakref
+
+_KJ_COMPILE_KEY = "torch.compile"
+_KJ_COMPILED_BY_MODEL = _kj_weakref.WeakKeyDictionary()  # BaseModel instance -> {key: compiled_module}
+
+# resolve compiled modules by the BaseModel actually executing
+def _kj_apply_torch_compile_wrapper(executor, *args, **kwargs):
+    compiled = _KJ_COMPILED_BY_MODEL.get(executor.class_obj)
+    if not compiled:
+        return executor(*args, **kwargs)  # this BaseModel wasn't compiled -> run eager, no swap
+    orig = {}
+    try:
+        for key, value in compiled.items():
+            orig[key] = comfy.utils.get_attr(executor.class_obj, key)
+            comfy.utils.set_attr(executor.class_obj, key, value)
+        return executor(*args, **kwargs)
+    finally:
+        for key, value in orig.items():
+            comfy.utils.set_attr(executor.class_obj, key, value)
+
+
+def kj_set_torch_compile_wrapper(model, backend, options=None, mode=None, fullgraph=False, dynamic=None, keys=("diffusion_model",)):
+    WrappersMP = comfy.patcher_extension.WrappersMP
+    model.remove_wrappers_with_key(WrappersMP.APPLY_MODEL, _KJ_COMPILE_KEY)
+    if not keys:
+        keys = ["diffusion_model"]
+    compile_kwargs = {"backend": backend, "options": options, "mode": mode, "fullgraph": fullgraph, "dynamic": dynamic}
+    compiled_modules = {key: torch.compile(model=model.get_model_object(key), **compile_kwargs) for key in keys}
+    _KJ_COMPILED_BY_MODEL[model.model] = compiled_modules           # register by the BaseModel that will execute
+    model.add_wrapper_with_key(WrappersMP.APPLY_MODEL, _KJ_COMPILE_KEY, _kj_apply_torch_compile_wrapper)
+    model.model_options["torch_compile_kwargs"] = compile_kwargs
+
+
 class TorchCompileModelAdvanced:
     @classmethod
     def INPUT_TYPES(s):
@@ -505,7 +670,6 @@ class TorchCompileModelAdvanced:
     EXPERIMENTAL = True
 
     def patch(self, model, backend, fullgraph, mode, dynamic, dynamo_cache_size_limit, compile_transformer_blocks_only, debug_compile_keys, disable_dynamic_vram=False):
-        from comfy_api.torch_helpers import set_torch_compile_wrapper
         if disable_dynamic_vram:
             try:
                 m = model.clone(disable_dynamic=True)
@@ -519,9 +683,9 @@ class TorchCompileModelAdvanced:
         torch._dynamo.config.cache_size_limit = dynamo_cache_size_limit
 
         try:
+            compile_key_list = []
             if compile_transformer_blocks_only:
-                layer_types = ["double_blocks", "single_blocks", "layers", "transformer_blocks", "blocks", "visual_transformer_blocks", "text_transformer_blocks"]
-                compile_key_list = []
+                layer_types = ["double_blocks", "single_blocks", "layers", "transformer_blocks", "blocks", "visual_transformer_blocks", "text_transformer_blocks", "patch_blocks", "pixel_blocks"]
                 for layer_name in layer_types:
                     if hasattr(diffusion_model, layer_name):
                         blocks = getattr(diffusion_model, layer_name)
@@ -542,7 +706,9 @@ class TorchCompileModelAdvanced:
             except KeyError:
                 raise ValueError(f"Invalid dynamic arg {dynamic}")
 
-            set_torch_compile_wrapper(model=m, keys=compile_key_list, backend=backend, mode=mode, dynamic=dynamic, fullgraph=fullgraph)
+            if not disable_dynamic_vram and getattr(m, "is_dynamic", lambda: False)():
+                patch_aimdo_for_compile() # reduce recompiles with dynamic VRAM, will break the graph still but better than nothing
+            kj_set_torch_compile_wrapper(model=m, keys=compile_key_list, **build_compile_kwargs(backend, mode, fullgraph, dynamic))
         except Exception as e:
             raise RuntimeError("Failed to compile model") from e
 
@@ -857,6 +1023,12 @@ try:
 except ImportError:
     apply_rotary_emb = None
 
+try:
+    from comfy.ldm.lightricks.model import GuideAttentionMask as _GuideAttentionMask, _attention_with_guide_mask as _ltx_attn_with_guide_mask
+except ImportError:
+    _GuideAttentionMask = None
+    _ltx_attn_with_guide_mask = None
+
 
 def ltxv_feta_forward(self, x, context=None, mask=None, pe=None, k_pe=None, transformer_options={}):
     q = self.to_q(x)
@@ -875,6 +1047,8 @@ def ltxv_feta_forward(self, x, context=None, mask=None, pe=None, k_pe=None, tran
 
     if mask is None:
         out = comfy.ldm.modules.attention.optimized_attention(q, k, v, self.heads, attn_precision=self.attn_precision, transformer_options=transformer_options)
+    elif _GuideAttentionMask is not None and isinstance(mask, _GuideAttentionMask):
+        out = _ltx_attn_with_guide_mask(q, k, v, self.heads, mask, attn_precision=self.attn_precision, transformer_options=transformer_options)
     else:
         out = comfy.ldm.modules.attention.optimized_attention_masked(q, k, v, self.heads, mask, attn_precision=self.attn_precision, transformer_options=transformer_options)
 
@@ -1115,10 +1289,8 @@ class WanVideoNAG:
         diffusion_model.text_embedding.to(device)
         context = diffusion_model.text_embedding(conditioning[0][0].to(device, dtype))
 
-        type_str = str(type(model.model.model_config).__name__)
-        i2v = True if "WAN21_I2V" in type_str else False
-
         for idx, block in enumerate(diffusion_model.blocks):
+            i2v = hasattr(block.cross_attn, "k_img")
             patched_attn = WanCrossAttentionPatch(context, nag_scale, nag_alpha, nag_tau, i2v, input_type=input_type, inplace=inplace).__get__(block.cross_attn, block.__class__)
 
             model_clone.add_object_patch(f"diffusion_model.blocks.{idx}.cross_attn.forward", patched_attn)
@@ -1763,6 +1935,120 @@ class WanChunkFeedForward(io.ComfyNode):
 
         return io.NodeOutput(model_clone)
 
+
+# Ideogram4 peak-VRAM patches (FFN sequence chunking + bf16 RoPE)
+from comfy.ldm.lumina.model import FeedForward as _Ideogram4FeedForward
+from comfy.ldm.modules.attention import optimized_attention_masked as _ideogram4_attn
+
+
+def ideogram4_ffn_chunked_forward(self, x):
+    # x: (B, L, dim). Chunk over the token dim so the (B, L, hidden) SwiGLU
+    if x.shape[1] > self.kj_dim_threshold and self.kj_num_chunks > 1:
+        out = [_Ideogram4FeedForward.forward(self, c) for c in torch.chunk(x, self.kj_num_chunks, dim=1)]
+        return torch.cat(out, dim=1)
+    return _Ideogram4FeedForward.forward(self, x)
+
+
+class Ideogram4FFNChunkPatch:
+    def __init__(self, num_chunks, dim_threshold):
+        self.num_chunks = num_chunks
+        self.dim_threshold = dim_threshold
+
+    def __get__(self, obj, objtype=None):
+        def wrapped_forward(self_module, *args, **kwargs):
+            self_module.kj_num_chunks = self.num_chunks
+            self_module.kj_dim_threshold = self.dim_threshold
+            return ideogram4_ffn_chunked_forward(self_module, *args, **kwargs)
+        return types.MethodType(wrapped_forward, obj)
+
+
+def _ideogram4_apply_rope_lowp(xq, xk, freqs_cis):
+    # (bf16/fp16) instead of being upcast to fp32 -> ~halves RoPE activation memory.
+    cos = freqs_cis[0].to(xq.dtype)
+    sin = freqs_cis[1].to(xq.dtype)
+    nsin = freqs_cis[2].to(xq.dtype)
+
+    q_embed = xq * cos
+    qs = q_embed.shape[-1] // 2
+    q_embed[..., :qs].addcmul_(xq[..., qs:], nsin)
+    q_embed[..., qs:].addcmul_(xq[..., :qs], sin)
+
+    k_embed = xk * cos
+    ks = k_embed.shape[-1] // 2
+    k_embed[..., :ks].addcmul_(xk[..., ks:], nsin)
+    k_embed[..., ks:].addcmul_(xk[..., :ks], sin)
+    return q_embed, k_embed
+
+
+def ideogram4_attention_lowp_rope_forward(self, x, attn_mask, freqs_cis, transformer_options={}):
+    batch_size, seq_len, _ = x.shape
+    q, k, v = self.qkv(x).view(batch_size, seq_len, 3, self.num_heads, self.head_dim).unbind(dim=2)
+    q = self.norm_q(q).transpose(1, 2)
+    k = self.norm_k(k).transpose(1, 2)
+    v = v.transpose(1, 2)
+    q, k = _ideogram4_apply_rope_lowp(q, k, freqs_cis)
+    out = _ideogram4_attn(q, k, v, self.num_heads, attn_mask, skip_reshape=True, transformer_options=transformer_options)
+    return self.o(out)
+
+
+class Ideogram4RopePatch:
+    def __get__(self, obj, objtype=None):
+        return types.MethodType(ideogram4_attention_lowp_rope_forward, obj)
+
+
+class Ideogram4OptimizationsKJ(io.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="Ideogram4OptimizationsKJ",
+            display_name="Ideogram4 Optimizations KJ",
+            category="KJNodes/experimental",
+            description="EXPERIMENTAL AND MAY CHANGE THE MODEL OUTPUT!! Reduces peak VRAM of the Ideogram4 forward. "
+                        "chunk_ffn splits the SwiGLU activations over the token dim; bf16_rope applies RoPE in the model "
+                        "dtype instead of upcasting to fp32. Both target the two largest transient tensors in the block.",
+            is_experimental=True,
+            inputs=[
+                io.Model.Input("model"),
+                io.Boolean.Input("chunk_ffn", default=True,
+                                 tooltip="Chunk the feedforward activations over the sequence dim to cap the (B, L, hidden) intermediate."),
+                io.Int.Input("ffn_chunks", default=2, min=1, max=64, step=1,
+                             tooltip="Number of chunks to split the feedforward sequence into. More chunks = lower peak, slightly more overhead."),
+                io.Int.Input("ffn_seq_threshold", default=1024, min=256, max=65536, step=256,
+                             tooltip="Only chunk when the token sequence length exceeds this (skips chunking for tiny sequences)."),
+                io.Boolean.Input("bf16_rope", default=True,
+                                 tooltip="Apply RoPE in the input dtype instead of fp32. ~Halves RoPE activation memory; matches the HF reference dtype."),
+            ],
+            outputs=[
+                io.Model.Output(display_name="model"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, model, chunk_ffn, ffn_chunks, ffn_seq_threshold, bf16_rope) -> io.NodeOutput:
+        if not chunk_ffn and not bf16_rope:
+            return io.NodeOutput(model)
+
+        m = model.clone()
+        diffusion_model = m.get_model_object("diffusion_model")
+
+        layers = getattr(diffusion_model, "layers", None)
+        if not layers or not hasattr(layers[0], "feed_forward") or not hasattr(layers[0], "attention"):
+            logging.warning("Ideogram4OptimizationsKJ: model does not look like Ideogram4 "
+                            "(expected diffusion_model.layers[*].feed_forward/.attention); returning model unchanged.")
+            return io.NodeOutput(model)
+
+        for idx, block in enumerate(layers):
+            if chunk_ffn and ffn_chunks > 1:
+                patched_ffn = Ideogram4FFNChunkPatch(ffn_chunks, ffn_seq_threshold).__get__(block.feed_forward, block.feed_forward.__class__)
+                m.add_object_patch(f"diffusion_model.layers.{idx}.feed_forward.forward", patched_ffn)
+            if bf16_rope:
+                patched_attn = Ideogram4RopePatch().__get__(block.attention, block.attention.__class__)
+                m.add_object_patch(f"diffusion_model.layers.{idx}.attention.forward", patched_attn)
+
+        return io.NodeOutput(m)
+
+
 from comfy.samplers import KSAMPLER
 from comfy.k_diffusion.sampling import to_d
 
@@ -2005,3 +2291,83 @@ class SamplerSelfRefineVideo(io.ComfyNode):
             "seed": seed,
         })
         return io.NodeOutput(sampler)
+
+
+# Multi-feature linear bias corrector for PiD (Flux2 backbone, 4-step).
+# Calibrated on 124 natural-image samples (LOO-CV per-channel RMSE 0.027/0.026/0.024).
+# Held-out validation on 20 unseen images: 60% reduction in total drift vs uncorrected.
+# Features per row: [R_mean, G_mean, B_mean, R_std, G_std, B_std,
+#                    R_mean*G_mean, R_mean*B_mean, G_mean*B_mean, intercept(1.0)]
+# Columns: predicted bias for R, G, B (subtract from x0_pred at step 0).
+PID_BIAS_COEF_FLUX2 = torch.tensor([
+    [-0.130306, +0.127184, +0.014058],  # R_mean
+    [-0.053279, -0.408929, +0.004243],  # G_mean
+    [-0.009386, +0.109546, -0.134091],  # B_mean
+    [-0.033373, -0.011615, -0.026129],  # R_std
+    [+0.180052, +0.062021, +0.071317],  # G_std
+    [-0.067958, -0.058595, -0.098645],  # B_std
+    [-0.248116, -0.240633, -0.105600],  # R_mean*G_mean
+    [+0.304035, +0.322566, +0.093224],  # R_mean*B_mean
+    [-0.157648, -0.227127, -0.112368],  # G_mean*B_mean
+    [-0.062814, +0.030765, +0.062735],  # intercept
+], dtype=torch.float32)
+
+
+class PiDColorBiasCorrection:
+    @classmethod
+    def INPUT_TYPES(s):
+        return {"required": {
+            "model": ("MODEL",),
+            "strength": ("FLOAT", {"default": 1.0, "min": -20.0, "max": 20.0, "step": 0.01,
+                                   "tooltip": "Correction strength. 1.0 = full predicted bias subtracted. <1 = milder, >1 = stronger, 0 = disabled."}),
+            "backbone": (["flux2"], {"default": "flux2",
+                                     "tooltip": "Calibrated PiD backbone (currently only flux2 — others use the same model but coefficients differ)."}),
+        }}
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "patch"
+    CATEGORY = "KJNodes/experimental"
+    EXPERIMENTAL = True
+    DESCRIPTION = (
+        "PiD 4-step decoder color/brightness drift corrector. "
+        "Subtracts a per-channel bias from x0_pred at the first sampling step, "
+        "using a small linear model calibrated against the model's systematic drift "
+        "(model tends to brighten dark scenes and add a blue cast)."
+    )
+
+    def patch(self, model, strength, backbone):
+        if strength == 0.0 or backbone != "flux2":
+            return (model,)
+        coef_cpu = PID_BIAS_COEF_FLUX2  # (10, 3)
+
+        def pid_bias_post_cfg(args):
+            denoised = args["denoised"]
+            # Step detection: only apply at the first sampling step.
+            # Use sample_sigmas like CFGZeroStarAndInit for robustness across schedules.
+            try:
+                sigmas = args["model_options"]["transformer_options"]["sample_sigmas"]
+                sigma = args.get("sigma", args.get("timestep"))
+                # First step matches sigmas[0]
+                if sigma is None or not torch.isclose(sigma.max(), sigmas[0]).item():
+                    return denoised
+            except (KeyError, AttributeError):
+                # Fallback heuristic: PiD's first step has sigma=0.999
+                sigma = args.get("sigma")
+                if sigma is None or sigma.max().item() < 0.95:
+                    return denoised
+
+            coef = coef_cpu.to(denoised.device, dtype=denoised.dtype)
+            rgb_m = denoised.mean(dim=(0, 2, 3))
+            rgb_s = denoised.std(dim=(0, 2, 3))
+            one = torch.tensor(1.0, device=denoised.device, dtype=denoised.dtype)
+            feats = torch.stack([
+                rgb_m[0], rgb_m[1], rgb_m[2],
+                rgb_s[0], rgb_s[1], rgb_s[2],
+                rgb_m[0] * rgb_m[1], rgb_m[0] * rgb_m[2], rgb_m[1] * rgb_m[2],
+                one,
+            ])
+            bias = feats @ coef  # (3,)
+            return denoised - strength * bias.view(1, 3, 1, 1)
+
+        m = model.clone()
+        m.set_model_sampler_post_cfg_function(pid_bias_post_cfg)
+        return (m,)

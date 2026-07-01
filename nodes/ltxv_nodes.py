@@ -348,16 +348,24 @@ class LTXVAudioVideoMask(io.ComfyNode):
 
         return io.NodeOutput(video_latent, audio_latent)
 
-def _compute_attention(self, query, context, attn_precision=None, transformer_options={}):
-    """Compute attention and return the result. Cleans up intermediate tensors."""
+def _compute_attention(self, query, context, attn_precision=None, transformer_options={}, mask=None):
+    """Compute attention and return the result. Cleans up intermediate tensors.
+
+    When `mask` is non-None, bypass wrap_attn and call attention_pytorch directly —
+    sage and similar backends drop arbitrary masks.
+    """
     k = self.k_norm(self.to_k(context)).to(query.dtype)
     v = self.to_v(context).to(query.dtype)
-    x = comfy.ldm.modules.attention.optimized_attention(query, k, v, heads=self.heads, attn_precision=attn_precision, transformer_options=transformer_options).flatten(2)
+    if mask is None:
+        x = comfy.ldm.modules.attention.optimized_attention(query, k, v, heads=self.heads, attn_precision=attn_precision, transformer_options=transformer_options).flatten(2)
+    else:
+        x = comfy.ldm.modules.attention.attention_pytorch(query, k, v, heads=self.heads, mask=mask, attn_precision=attn_precision, _inside_attn_wrapper=True, transformer_options=transformer_options).flatten(2)
     del k, v
     return x
 
-def nag_attention(self, query, context_positive, nag_context, attn_precision=None, transformer_options={}):
-    x_positive = _compute_attention(self, query, context_positive, attn_precision, transformer_options)
+def nag_attention(self, query, context_positive, nag_context, attn_precision=None, transformer_options={}, mask=None):
+    # mask (e.g. PromptRelay's temporal routing) only applies to the real-context, not NAG context
+    x_positive = _compute_attention(self, query, context_positive, attn_precision, transformer_options, mask=mask)
     x_negative = _compute_attention(self, query, nag_context, attn_precision, transformer_options)
     return x_positive, x_negative
 
@@ -393,6 +401,11 @@ def normalized_attention_guidance(self, x_positive, x_negative):
 #region NAG
 def ltxv_crossattn_forward_nag(self, x, context, mask=None, transformer_options={}, **kwargs):
 
+    if mask is None:
+        mask_provider = transformer_options.get("promptrelay_mask_fn")
+        if mask_provider is not None:
+            mask = mask_provider(x.shape[1], context.shape[1], x.dtype, x.device, transformer_options)
+
     # Single or [pos, neg] pair
     if context.shape[0] == 1:
         x_pos, context_pos = x, context
@@ -405,7 +418,7 @@ def ltxv_crossattn_forward_nag(self, x, context, mask=None, transformer_options=
     q_pos = self.q_norm(self.to_q(x_pos))
     del x_pos
 
-    x_positive, x_negative = nag_attention(self, q_pos, context_pos, self.nag_context, attn_precision=self.attn_precision, transformer_options=transformer_options)
+    x_positive, x_negative = nag_attention(self, q_pos, context_pos, self.nag_context, attn_precision=self.attn_precision, transformer_options=transformer_options, mask=mask)
     del context_pos, q_pos
 
     x_pos_out = normalized_attention_guidance(self, x_positive, x_negative)
@@ -665,7 +678,7 @@ class WrappedPreviewer():
             message = BytesIO()
             message.write((1).to_bytes(length=4, byteorder='big')*2)
             message.write(ind.to_bytes(length=4, byteorder='big'))
-            message.write(struct.pack('16p', serv.last_node_id.encode('ascii')))
+            message.write(struct.pack('16p', (serv.last_node_id or "").encode('ascii')))
             i.save(message, format="JPEG", quality=95, compress_level=1)
             #NOTE: send sync already uses call_soon_threadsafe
             serv.send_sync(server.BinaryEventTypes.PREVIEW_IMAGE,
@@ -1711,6 +1724,94 @@ except ImportError:
         _qattn_sm90 = None
 
 from comfy.ldm.lightricks.model import apply_rotary_emb
+try:
+    from comfy.ldm.flux.math import apply_rope as _wan_apply_rope
+except ImportError:
+    _wan_apply_rope = None
+try:
+    from comfy.ldm.wan.model import WanT2VCrossAttention as _WanT2VCrossAttention, WanI2VCrossAttention as _WanI2VCrossAttention
+except ImportError:
+    _WanT2VCrossAttention = _WanI2VCrossAttention = None
+
+
+def _sageattn_int8_fp8_nhd(qkv, dtype):
+    # qkv: [q, k, v], each [batch, seq_len, num_heads, head_dim] in NHD layout. Returns o in the same layout.
+    # The list is consumed so the only references to the float q/k/v are the locals below, letting `del`
+    # actually free them before the kernel runs — attention is the VRAM peak in these models.
+    q, k, v = qkv
+    qkv.clear()
+    head_dim_og = q.shape[-1]
+
+    tensor_layout="NHD"
+    _tensor_layout = 0 # NHD
+    _is_caual = 0
+    _qk_quant_gran = 3
+    _return_lse = 0
+    sm_scale = head_dim_og**-0.5
+    quant_v_scale_max = 448.0
+
+    if _cuda_archs[0] in {"sm80", "sm86"}:
+        # mean-sub in-place: passing km= makes the triton quant materialize k - km as a full float copy
+        k.sub_(k.mean(dim=1, keepdim=True))
+        q_int8, q_scale, k_int8, k_scale = per_thread_int8_triton(q, k, tensor_layout=tensor_layout, BLKQ=128, WARPQ=32, BLKK=64, WARPK=64)
+        del q, k
+        o = torch.empty(q_int8.size(), dtype=dtype, device=q_int8.device)
+        v_fp16 = v.to(torch.float16)
+        del v
+        _qattn_sm80.qk_int8_sv_f16_accum_f32_attn(q_int8, k_int8, v_fp16, o, q_scale, k_scale, _tensor_layout, _is_caual, _qk_quant_gran, sm_scale, _return_lse)
+    elif _cuda_archs[0] == "sm75":
+        k.sub_(k.mean(dim=1, keepdim=True))
+        q_int8, q_scale, k_int8, k_scale = per_block_int8_triton(q, k, sm_scale=sm_scale, tensor_layout=tensor_layout)
+        del q, k
+        o, _ = attn_false(q_int8, k_int8, v, q_scale, k_scale, tensor_layout=tensor_layout, output_dtype=dtype, attn_mask=None, return_lse=False)
+        del v
+    elif _cuda_archs[0] == "sm89":
+        if not sageplus_sm89_available:
+            pv_accum_dtype = "fp32+fp32"
+        else:
+            pv_accum_dtype = "fp32+fp16"
+            quant_v_scale_max = 2.25
+        k.sub_(k.mean(dim=1, keepdim=True))
+        q_int8, q_scale, k_int8, k_scale = per_thread_int8_triton(q, k, tensor_layout=tensor_layout, BLKQ=128, WARPQ=32, BLKK=64, WARPK=64)
+        del q, k
+        v_fp8, v_scale, _ = per_channel_fp8(v, tensor_layout=tensor_layout, scale_max=quant_v_scale_max, smooth_v=False)
+        del v
+        o = torch.empty(q_int8.size(), dtype=dtype, device=q_int8.device)
+        if pv_accum_dtype == "fp32+fp16":
+            _qattn_sm89.qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, _tensor_layout, _is_caual, _qk_quant_gran, sm_scale, _return_lse)
+        elif pv_accum_dtype == "fp32+fp32":
+            _qattn_sm89.qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, _tensor_layout, _is_caual, _qk_quant_gran, sm_scale, _return_lse)
+        del v_fp8, v_scale
+    elif _cuda_archs[0] == "sm90":
+        k.sub_(k.mean(dim=1, keepdim=True))
+        q_int8, q_scale, k_int8, k_scale = per_thread_int8_triton(q, k, tensor_layout=tensor_layout, BLKQ=64, WARPQ=16, BLKK=128, WARPK=128)
+        del q, k
+        v_fp8, v_scale, _ = per_channel_fp8(v, tensor_layout=tensor_layout, smooth_v=False)
+        del v
+        o = torch.empty(q_int8.size(), dtype=dtype, device=q_int8.device)
+        _qattn_sm90.qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, _tensor_layout, _is_caual, _qk_quant_gran, sm_scale, _return_lse)
+        del v_fp8, v_scale
+    elif _cuda_archs[0] == "sm120":
+        if not sageplus_sm89_available:
+            pv_accum_dtype = "fp32"
+        else:
+            pv_accum_dtype = "fp32+fp16"
+            quant_v_scale_max = 2.25
+        _qk_quant_gran = 2 # per warp
+        # km kept here: the CUDA quant fuses the mean-sub with no temp copy
+        q_int8, q_scale, k_int8, k_scale = per_warp_int8_cuda(q, k, km=k.mean(dim=1, keepdim=True), tensor_layout=tensor_layout, BLKQ=128, WARPQ=32, BLKK=64)
+        del q, k
+        v_fp8, v_scale, _ = per_channel_fp8(v, tensor_layout=tensor_layout, scale_max=quant_v_scale_max, smooth_v=False)
+        del v
+        o = torch.empty(q_int8.size(), dtype=dtype, device=q_int8.device)
+        if pv_accum_dtype == "fp32":
+            _qattn_sm89.qk_int8_sv_f8_accum_f32_fuse_v_scale_attn(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, _tensor_layout, _is_caual, _qk_quant_gran, sm_scale, _return_lse)
+        elif pv_accum_dtype == "fp32+fp16":
+            _qattn_sm89.qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, _tensor_layout, _is_caual, _qk_quant_gran, sm_scale, _return_lse)
+        del v_fp8, v_scale
+
+    del q_int8, q_scale, k_int8, k_scale
+    return o
 
 
 def ltx2_sageattn_forward(self, x, context=None, mask=None, pe=None, k_pe=None, transformer_options={}):
@@ -1757,69 +1858,9 @@ def ltx2_sageattn_forward(self, x, context=None, mask=None, pe=None, k_pe=None, 
     k = k.view(batch_size, k.shape[1], self.heads, head_dim_og)
     v = v.view(batch_size, v.shape[1], self.heads, head_dim_og)
 
-    tensor_layout="NHD"
-    _tensor_layout = 0 # NHD
-    _is_caual = 0
-    _qk_quant_gran = 3
-    _return_lse = 0
-    sm_scale = head_dim_og**-0.5
-    quant_v_scale_max = 448.0
-
-    if _cuda_archs[0] in {"sm80", "sm86"}:
-        q_int8, q_scale, k_int8, k_scale = per_thread_int8_triton(q, k, km=k.mean(dim=1, keepdim=True), tensor_layout=tensor_layout, BLKQ=128, WARPQ=32, BLKK=64, WARPK=64)
-        del q, k
-        o = torch.empty(q_int8.size(), dtype=dtype, device=q_int8.device)
-        v_fp16 = v.to(torch.float16)
-        del v
-        _qattn_sm80.qk_int8_sv_f16_accum_f32_attn(q_int8, k_int8, v_fp16, o, q_scale, k_scale, _tensor_layout, _is_caual, _qk_quant_gran, sm_scale, _return_lse)
-    elif _cuda_archs[0] == "sm75":
-        q_int8, q_scale, k_int8, k_scale = per_block_int8_triton(q, k, km=k.mean(dim=1, keepdim=True), sm_scale=sm_scale, tensor_layout=tensor_layout)
-        del q, k
-        o, _ = attn_false(q_int8, k_int8, v, q_scale, k_scale, tensor_layout=tensor_layout, output_dtype=dtype, attn_mask=None, return_lse=False)
-        del v
-    elif _cuda_archs[0] == "sm89":
-        if not sageplus_sm89_available:
-            pv_accum_dtype = "fp32+fp32"
-        else:
-            pv_accum_dtype = "fp32+fp16"
-            quant_v_scale_max = 2.25
-        q_int8, q_scale, k_int8, k_scale = per_thread_int8_triton(q, k, km=k.mean(dim=1, keepdim=True), tensor_layout=tensor_layout, BLKQ=128, WARPQ=32, BLKK=64, WARPK=64)
-        del q, k
-        v_fp8, v_scale, _ = per_channel_fp8(v, tensor_layout=tensor_layout, scale_max=quant_v_scale_max, smooth_v=False)
-        del v
-        o = torch.empty(q_int8.size(), dtype=dtype, device=q_int8.device)
-        if pv_accum_dtype == "fp32+fp16":
-            _qattn_sm89.qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, _tensor_layout, _is_caual, _qk_quant_gran, sm_scale, _return_lse)
-        elif pv_accum_dtype == "fp32+fp32":
-            _qattn_sm89.qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, _tensor_layout, _is_caual, _qk_quant_gran, sm_scale, _return_lse)
-        del v_fp8, v_scale
-    elif _cuda_archs[0] == "sm90":
-        q_int8, q_scale, k_int8, k_scale = per_thread_int8_triton(q, k, km=k.mean(dim=1, keepdim=True), tensor_layout=tensor_layout, BLKQ=64, WARPQ=16, BLKK=128, WARPK=128)
-        del q, k,
-        v_fp8, v_scale, _ = per_channel_fp8(v, tensor_layout=tensor_layout, smooth_v=False)
-        del v
-        o = torch.empty(q_int8.size(), dtype=dtype, device=q_int8.device)
-        _qattn_sm90.qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, _tensor_layout, _is_caual, _qk_quant_gran, sm_scale, _return_lse)
-        del v_fp8, v_scale
-    elif _cuda_archs[0] == "sm120":
-        if not sageplus_sm89_available:
-            pv_accum_dtype = "fp32"
-        else:
-            pv_accum_dtype = "fp32+fp16"
-            quant_v_scale_max = 2.25
-        _qk_quant_gran = 2 # per warp
-        q_int8, q_scale, k_int8, k_scale = per_warp_int8_cuda(q, k, km=k.mean(dim=1, keepdim=True), tensor_layout=tensor_layout, BLKQ=128, WARPQ=32, BLKK=64)
-        del q, k
-        v_fp8, v_scale, _ = per_channel_fp8(v, tensor_layout=tensor_layout, scale_max=quant_v_scale_max, smooth_v=False)
-        del v
-        o = torch.empty(q_int8.size(), dtype=dtype, device=q_int8.device)
-        if pv_accum_dtype == "fp32":
-            _qattn_sm89.qk_int8_sv_f8_accum_f32_fuse_v_scale_attn(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, _tensor_layout, _is_caual, _qk_quant_gran, sm_scale, _return_lse)
-        elif pv_accum_dtype == "fp32+fp16":
-            _qattn_sm89.qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf(q_int8, k_int8, v_fp8, o, q_scale, k_scale, v_scale, _tensor_layout, _is_caual, _qk_quant_gran, sm_scale, _return_lse)
-        del v_fp8, v_scale
-
-    del q_int8, q_scale, k_int8, k_scale
+    qkv = [q, k, v]
+    del q, k, v
+    o = _sageattn_int8_fp8_nhd(qkv, dtype)
 
     # o is [B, T, H, D] from sage kernel (NHD layout)
     if self.to_gate_logits is not None:
@@ -1828,6 +1869,109 @@ def ltx2_sageattn_forward(self, x, context=None, mask=None, pe=None, k_pe=None, 
         del gate_logits
 
     return self.to_out(o.view(batch_size, seq_len, -1))
+
+
+def wan_sageattn_forward(self, x, freqs, transformer_options={}):
+    r"""
+    Args:
+        x(Tensor): Shape [B, L, num_heads, C / num_heads]
+        freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
+    """
+    dtype = x.dtype
+    b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
+
+    q = self.norm_q(self.q(x)).view(b, s, n, d)
+    k = self.norm_k(self.k(x)).view(b, s, n, d)
+    q, k = _wan_apply_rope(q, k, freqs)
+    v = self.v(x).view(b, s, n, d)
+
+    qkv = [q, k, v]
+    del q, k, v
+    o = _sageattn_int8_fp8_nhd(qkv, dtype)
+
+    return self.o(o.view(b, s, n * d))
+
+
+def wan_t2v_cross_sageattn_forward(self, x, context, transformer_options={}, **kwargs):
+    dtype = x.dtype
+    b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
+
+    q = self.norm_q(self.q(x)).view(b, s, n, d)
+    k = self.norm_k(self.k(context)).view(b, -1, n, d)
+    v = self.v(context).view(b, -1, n, d)
+
+    qkv = [q, k, v]
+    del q, k, v
+    o = _sageattn_int8_fp8_nhd(qkv, dtype)
+
+    return self.o(o.view(b, s, n * d))
+
+
+def wan_i2v_cross_sageattn_forward(self, x, context, context_img_len, transformer_options={}):
+    dtype = x.dtype
+    b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
+
+    context_img = context[:, :context_img_len]
+    context = context[:, context_img_len:]
+
+    q = self.norm_q(self.q(x)).view(b, s, n, d)
+    k_img = self.norm_k_img(self.k_img(context_img)).view(b, -1, n, d)
+    v_img = self.v_img(context_img).view(b, -1, n, d)
+    # local q reference survives the helper's consume — still needed for the text attention below
+    qkv_img = [q, k_img, v_img]
+    del k_img, v_img
+    img_o = _sageattn_int8_fp8_nhd(qkv_img, dtype)
+
+    k = self.norm_k(self.k(context)).view(b, -1, n, d)
+    v = self.v(context).view(b, -1, n, d)
+    qkv = [q, k, v]
+    del q, k, v
+    o = _sageattn_int8_fp8_nhd(qkv, dtype)
+
+    o.add_(img_o)
+    del img_o
+    return self.o(o.view(b, s, n * d))
+
+
+class WanVideoMemoryEfficientSageAttentionPatch(io.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="WanVideoMemoryEfficientSageAttentionPatch",
+            display_name="WanVideo Mem Eff Sage Attention Patch",
+            category="KJNodes/wan",
+            description="EXPERIMENTAL! Activates custom sageattention on the WanVideo self-attention to reduce peak VRAM usage, overrides the attention mode. Requires latest sageattention version.",
+            is_experimental=True,
+            inputs=[
+                io.Model.Input("model"),
+            ],
+            outputs=[
+                io.Model.Output(display_name="model"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, model) -> io.NodeOutput:
+        if _cuda_archs is None:
+            raise RuntimeError("sageattention is not new enough version or could not determine CUDA architecture, cannot apply WanVideo Memory Efficient Sage Attention Patch.")
+        if _wan_apply_rope is None:
+            raise RuntimeError("Could not import apply_rope from comfy.ldm.flux.math, cannot apply WanVideo Memory Efficient Sage Attention Patch.")
+        model_clone = model.clone()
+        diffusion_model = model_clone.get_model_object("diffusion_model")
+
+        logging.info("Applying WanVideo Memory Efficient Sage Attention Patch to all transformer blocks")
+
+        for idx, block in enumerate(diffusion_model.blocks):
+            model_clone.add_object_patch(f"diffusion_model.blocks.{idx}.self_attn.forward", wan_sageattn_forward.__get__(block.self_attn, block.self_attn.__class__))
+            cross_attn = getattr(block, "cross_attn", None)
+            # exact type match on purpose: subclasses like WanT2VCrossAttentionGather have different semantics
+            if cross_attn is not None and type(cross_attn) is _WanI2VCrossAttention:
+                model_clone.add_object_patch(f"diffusion_model.blocks.{idx}.cross_attn.forward", wan_i2v_cross_sageattn_forward.__get__(cross_attn, cross_attn.__class__))
+            elif cross_attn is not None and type(cross_attn) is _WanT2VCrossAttention:
+                model_clone.add_object_patch(f"diffusion_model.blocks.{idx}.cross_attn.forward", wan_t2v_cross_sageattn_forward.__get__(cross_attn, cross_attn.__class__))
+
+        return io.NodeOutput(model_clone)
 
 
 import folder_paths
